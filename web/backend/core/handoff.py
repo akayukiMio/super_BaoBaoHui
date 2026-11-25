@@ -56,6 +56,13 @@ class HandoffQueue:
                     self.jobs = [j for j in data if isinstance(j, dict) and j.get("job_id")]
         except Exception:
             self.jobs = []
+        # 上次进程被杀时正在跑的 job：没有任何 worker 会再更新它，必须重新排队，
+        # 否则它会永远停在 running，后面的队列也跟着不动。
+        for j in self.jobs:
+            if j.get("state") == "running":
+                j["state"] = "queued"
+                j["started_at"] = None
+                j["note"] = (j.get("note") or "") + " [上次中断，已重新排队]"
 
     def _save(self):
         try:
@@ -189,21 +196,36 @@ class HandoffRunner(threading.Thread):
                 time.sleep(1.0)
 
     def _run_job(self, job: dict):
-        settings = handoff_settings(job.get("settings_override"))
-        ok = self.tm.start(job["paths"], settings, job.get("source_dir") or None)
-        if not ok:
-            # 手动会话正在跑，稍后重试
-            self.queue.requeue(job["job_id"])
-            time.sleep(1.0)
-            return
-        while self.tm.is_processing and not self._stop.is_set():
-            time.sleep(0.5)
-        results = []
         try:
-            results = [vf.to_dict() for vf in self.tm.files]
-        except Exception:
+            settings = handoff_settings(job.get("settings_override"))
+            ok = self.tm.start(job["paths"], settings, job.get("source_dir") or None)
+            if not ok:
+                # 手动会话正在跑，稍后重试
+                self.queue.requeue(job["job_id"])
+                time.sleep(1.0)
+                return
+            # 硬上限 30 分钟：即使 worker 内部意外挂死，消费者线程也不能无限等下去
+            # （否则 is_processing 永远为真，整条队列永久堵死）
+            deadline = time.time() + 1800
+            while self.tm.is_processing and not self._stop.is_set():
+                if time.time() > deadline:
+                    try:
+                        self.tm.stop()
+                    except Exception:
+                        pass
+                    time.sleep(2)
+                    self.queue.finish(job["job_id"], "failed", [], "任务超过 30 分钟未完成，已强制终止（看门狗）")
+                    return
+                time.sleep(0.5)
             results = []
-        self.queue.finish(job["job_id"], "done", results, "")
+            try:
+                results = [vf.to_dict() for vf in self.tm.files]
+            except Exception:
+                results = []
+            self.queue.finish(job["job_id"], "done", results, "")
+        except Exception as e:
+            # 失败也要落状态，不能把 job 永远留在 running
+            self.queue.finish(job["job_id"], "failed", [], str(e))
 
 
 # 全局单例（由 main.py 在 startup 时接线）

@@ -69,6 +69,23 @@ class CompressionWorker:
             pass
 
     def _run(self):
+        # 兜底：任何未捕获异常都不能让线程静默死掉（否则 is_processing 永远为真、队列卡死）
+        try:
+            self._run_inner()
+        except Exception as e:
+            import traceback
+            try:
+                crash_dir = LogManager.LOG_DIR / "崩溃日志"
+                crash_dir.mkdir(parents=True, exist_ok=True)
+                (crash_dir / f"crash_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log").write_text(
+                    traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+            self._send("log", f"[错误] 处理线程异常终止: {e}")
+        finally:
+            self._send("finished", None)
+
+    def _run_inner(self):
         total = len(self.files)
         done_count = skipped_count = error_count = moved_count = 0
         total_original_size = total_compressed_size = 0
@@ -219,7 +236,6 @@ class CompressionWorker:
                 f"共节省空间 : {self._fmt_size(saved)}  (压缩率 {ratio:.1f}%)",
             ])
         logger.finish_session(summary_lines)
-        self._send("finished", None)
 
     def _log_error(self, logger, vf, idx, total):
         lines = [
@@ -373,8 +389,33 @@ class CompressionWorker:
 
         stderr_tail = deque(maxlen=15)
         last_progress_time = time.time()
-        for line in process.stderr:
-            stderr_tail.append(line.rstrip())
+
+        # 看门狗式 stderr 读取（实测坑：ffmpeg 退出后管道句柄可能被继承者持有、永不 EOF，
+        # 直接 for-line 迭代会永久阻塞 → is_processing 永远为真、整条队列卡死，只能重启）。
+        # 改由 daemon 子线程喂行，主循环带超时消费：
+        #   ① 进程已死但 EOF 迟迟不来 → 宽限 10s 后强制断流；
+        #   ② 进程活着但 180s 无任何输出 → 判定卡死，杀掉 ffmpeg；
+        #   ③ 收尾 wait 也带超时，绝不无限等。
+        import queue as _queue
+        line_q: _queue.Queue = _queue.Queue()
+
+        def _pump_stderr():
+            try:
+                for ln in process.stderr:
+                    line_q.put(ln)
+            except Exception:
+                pass
+            finally:
+                line_q.put(None)   # EOF/异常哨兵
+
+        threading.Thread(target=_pump_stderr, daemon=True, name="ffmpeg-stderr-pump").start()
+
+        STALL_LIMIT = 180
+        DEAD_EOF_GRACE = 10
+        watchdog_killed = False
+        eof = False
+        last_line_time = time.time()
+        while not eof:
             if self._stop_event.is_set():
                 process.kill()
                 vf.status = "error"
@@ -386,8 +427,25 @@ class CompressionWorker:
                     except OSError:
                         pass
                 return "error"
+            try:
+                item = line_q.get(timeout=2.0)
+            except _queue.Empty:
+                now = time.time()
+                if process.poll() is not None and now - last_line_time > DEAD_EOF_GRACE:
+                    break   # 进程已死、管道不关 → 句柄泄漏，断流进产物校验
+                if now - last_line_time > STALL_LIMIT:
+                    watchdog_killed = True
+                    process.kill()
+                    break   # 长期静默疑似 I/O 卡死，杀掉交给产物校验
+                continue
+            if item is None:
+                break
+            last_line_time = time.time()
+            line = item
+            stderr_tail.append(line.rstrip())
 
-            self._pause_event.wait()
+            # 注意：暂停不能阻塞这里的 stderr 读取。以前这里 wait() 会让 ffmpeg 写满管道后
+            # 永久阻塞 → 进度停在 100% 但工人线程永远不结束。暂停只在“文件与文件之间”生效。
 
             if "time=" in line:
                 try:
@@ -404,19 +462,32 @@ class CompressionWorker:
                 except (IndexError, ValueError):
                     pass
 
-        process.wait()
+        if watchdog_killed:
+            self._send("log", f"[看门狗] {vf.path.name} ffmpeg 静默超 {STALL_LIMIT}s，已强制结束并校验产物")
+        try:
+            process.wait(timeout=15)
+        except Exception:
+            process.kill()
         vf.encode_seconds = time.time() - encode_start
 
-        if process.returncode != 0:
-            vf.status = "error"
-            vf.error_msg = f"FFmpeg 返回码: {process.returncode}"
-            vf.error_detail = "\n".join(stderr_tail)
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except OSError:
-                    pass
-            return "error"
+        rc = process.returncode
+        if rc is None:
+            rc = process.poll()
+        if rc != 0:
+            # 异常退出/被看门狗杀：ffmpeg 正常完成但管道句柄泄漏的场景里产物其实是完整的，
+            # 用产物校验（非空 + 时长吻合）救回，避免白压一遍；校验不过才判错
+            if output_path.exists() and output_path.stat().st_size > 0 and self._output_matches(vf, output_path):
+                self._send("log", f"[救回] {vf.path.name} ffmpeg 退出异常但产物校验通过，按完成处理")
+            else:
+                vf.status = "error"
+                vf.error_msg = f"FFmpeg 返回码: {rc}" + ("（看门狗强制结束）" if watchdog_killed else "")
+                vf.error_detail = "\n".join(stderr_tail)
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except OSError:
+                        pass
+                return "error"
 
         if not output_path.exists() or output_path.stat().st_size == 0:
             vf.status = "error"
