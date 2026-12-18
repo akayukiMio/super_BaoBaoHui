@@ -23,12 +23,16 @@ from .history import load_config
 QUEUE_FILE = APP_DIR / "handoff_queue.json"
 _SETTING_KEYS = (
     "encoder", "crf", "preset", "output_subdir", "scale", "audio_bitrate",
-    "overwrite", "max_resolution", "custom_output_dir", "force_compress",
+    "overwrite", "max_resolution", "custom_output_dir", "force_compress", "inplace",
 )
 
 
 def handoff_settings(override: Optional[dict] = None) -> dict:
-    """用压缩器自己保存的配置构造 settings；交接任务固定开启自动清理/归档。"""
+    """用压缩器自己保存的配置构造 settings；交接任务固定开启自动清理/归档。
+
+    inplace=True（beidewu 联动）：跳过删源/归档流程，由 worker 就在源文件同一目录
+    用临时文件编码，压小了才原子替换原文件（位置/文件名不变）。
+    """
     cfg = load_config() or {}
     s = {k: cfg.get(k) for k in _SETTING_KEYS if k in cfg}
     s["auto_delete_source"] = True
@@ -37,6 +41,10 @@ def handoff_settings(override: Optional[dict] = None) -> dict:
         for k, v in override.items():
             if k in _SETTING_KEYS or k in ("auto_delete_source", "auto_archive_source"):
                 s[k] = v
+    if s.get("inplace"):
+        s["auto_delete_source"] = False
+        s["auto_archive_source"] = False
+        s["overwrite"] = True
     return s
 
 
@@ -214,6 +222,14 @@ class HandoffRunner(threading.Thread):
                     except Exception:
                         pass
                     time.sleep(2)
+                    # 兜底：停止信号对卡在不可中断系统调用里的线程无效（实测 SHFileOperation
+                    # 会卡在 combase CoInitializeEx）。这里强制复位处理标志，否则
+                    # is_processing 永远为真，后面的队列会被一个僵尸任务永久堵死。
+                    if self.tm.is_processing:
+                        try:
+                            self.tm.is_processing = False
+                        except Exception:
+                            pass
                     self.queue.finish(job["job_id"], "failed", [], "任务超过 30 分钟未完成，已强制终止（看门狗）")
                     return
                 time.sleep(0.5)

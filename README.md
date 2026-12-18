@@ -111,6 +111,25 @@ POST /api/handoff
 
 `python web/run_web.py --no-browser` 供外部工具代拉起：只启动后端，不打开浏览器。
 
+### 就地压缩模式（`inplace`，供下载工具"下载完成即压缩"）
+
+`POST /api/handoff` 的 `settings_override` 可带 `{"inplace": true}`：
+
+- 不写自定义输出目录、不删源、不归档；在**源文件同目录**写 `<name>.compressing.mp4` 临时文件；
+- 编码完成且 ffprobe 时长校验通过、体积变小时才 `os.replace` 覆盖原文件（位置/文件名不变）；
+- 压不小 / 校验失败 / 出错时：保留原文件、清掉临时文件；
+- 该模式下强制 `auto_delete_source=false`、`auto_archive_source=false`、`overwrite=true`。
+
+适合"先把完整原片下载到本地，再交压缩器就地替换"的下载工具联动（下载与压缩可并行，
+但压缩的是已经完整的文件，不是流式边下边压）。
+
+其它稳定性改动：
+
+- Windows 回收站 `SHFileOperationW` 偶发卡死在 combase 初始化（表现为进度 100% 不动、整个队列堵死）：
+  现在放到独立 daemon 线程并显式 STA `CoInitializeEx`，调用方带 20 秒超时，超时按失败处理（源文件保留），
+  worker 不再被拖死。
+- 交接消费者 30 分钟看门狗触发强制停止后，会复位 `is_processing`，避免僵尸任务永久堵队列。
+
 ## 安全说明
 - 服务仅监听 `127.0.0.1`，不暴露到局域网。
 - `.processing_history.json`、`handoff_queue.json`、`logs/`、`.venv/`、`node_modules/`、`dist/`、`web/.run/` 均已 `.gitignore` 排除，不会入库。

@@ -67,6 +67,7 @@ class CompressionSettings:
     # 工作流自动化（只有交接任务默认开启，手动会话保持原行为）
     auto_delete_source: bool = False    # 压缩成功且产物校验通过 -> 源文件进回收站
     auto_archive_source: bool = False   # 没压动/无需压缩 -> 把源文件搬到存储目录（平铺）
+    inplace: bool = False               # 就地压缩（beidewu 联动）：临时文件编码，压小则替换原文件，位置/文件名不变
 
     @classmethod
     def from_dict(cls, d: dict) -> "CompressionSettings":

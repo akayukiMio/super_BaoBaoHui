@@ -145,7 +145,8 @@ class CompressionWorker:
                     total_original_size += vf.size
                     total_compressed_size += vf.output_size
                     ratio = (1 - vf.output_size / vf.size) * 100 if vf.size > 0 else 0
-                    action = "，源已进回收站" if vf.source_action == "deleted" else ""
+                    action = "，源已进回收站" if vf.source_action == "deleted" else (
+                        "，已就地替换原文件" if vf.source_action == "replaced" else "")
                     self._send("log",
                         f"[完成] {vf.path.name}  "
                         f"{self._fmt_size(vf.size)} → {self._fmt_size(vf.output_size)}  "
@@ -339,6 +340,7 @@ class CompressionWorker:
             if send_to_recycle_bin(str(vf.path)):
                 vf.source_action = "deleted"
                 return True
+            self._send("log", f"[警告] 源文件移入回收站失败或超时，已保留原文件: {vf.path.name}")
         except Exception:
             pass
         return False
@@ -347,17 +349,23 @@ class CompressionWorker:
         vf.status = "processing"
         self._send("file_status_update", vf.to_dict())
 
-        if self.settings.custom_output_dir and self.source_dir:
+        in_place = bool(getattr(self.settings, "inplace", False))
+        if in_place:
+            # 就地压缩（beidewu 联动）：临时文件放源同目录（同卷 os.replace 原子替换），
+            # 压小才替换原文件，最终位置/文件名不变；不进回收站、不搬存储目录
+            output_dir = vf.path.parent
+            output_path = output_dir / (vf.path.stem + ".compressing" + (vf.path.suffix or ".mp4"))
+        elif self.settings.custom_output_dir and self.source_dir:
             rel_path = vf.path.parent.relative_to(self.source_dir)
             output_dir = Path(self.settings.custom_output_dir) / rel_path
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / (vf.path.stem + ".mp4")
         else:
             output_dir = vf.path.parent / self.settings.output_subdir
-        output_dir.mkdir(parents=True, exist_ok=True)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / (vf.path.stem + ".mp4")
 
-        output_name = vf.path.stem + ".mp4"
-        output_path = output_dir / output_name
-
-        if output_path.exists() and output_path.stat().st_size > 0 and not self.settings.overwrite:
+        if not in_place and output_path.exists() and output_path.stat().st_size > 0 and not self.settings.overwrite:
             vf.status = "skipped"
             vf.output_path = output_path
             vf.output_size = output_path.stat().st_size
@@ -367,7 +375,7 @@ class CompressionWorker:
         if not self.settings.force_compress and vf.codec.lower() in ALREADY_COMPRESSED_CODECS:
             vf.status = "skipped"
             vf.error_msg = f"源文件已是 {vf.codec.upper()} 编码，无需重新压缩"
-            if self._archive_source(vf):
+            if not in_place and self._archive_source(vf):
                 vf.status = "moved"
                 return "moved"
             return "skipped"
@@ -503,11 +511,42 @@ class CompressionWorker:
                 output_path.unlink()
             except OSError:
                 pass
+            if in_place:
+                return "skipped"
             # 没压动：把源原片搬进存储目录，保证 E: 干净
             if self._archive_source(vf):
                 vf.status = "moved"
                 return "moved"
             return "skipped"
+
+        if in_place:
+            # 产物时长校验通过才替换原文件；校验/替换失败都保留原文件
+            if not self._output_matches(vf, output_path):
+                vf.status = "error"
+                vf.error_msg = "压缩产物校验失败（时长不一致），已保留原文件"
+                try:
+                    output_path.unlink()
+                except OSError:
+                    pass
+                return "error"
+            try:
+                os.replace(str(output_path), str(vf.path))
+            except OSError as e:
+                vf.status = "error"
+                vf.error_msg = f"替换原文件失败: {e}"
+                try:
+                    output_path.unlink()
+                except OSError:
+                    pass
+                return "error"
+            vf.status = "done"
+            vf.output_path = vf.path
+            vf.output_size = output_size
+            vf.progress = 100.0
+            vf.source_action = "replaced"
+            self._send("file_progress", 100.0)
+            self._send("log", f"[就地替换] {vf.path.name} 已用压缩产物替换原文件")
+            return "done"
 
         vf.status = "done"
         vf.output_path = output_path
