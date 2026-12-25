@@ -112,11 +112,16 @@ class HandoffQueue:
             for j in active:
                 if paths & set(j.get("paths") or []):
                     return False, "duplicate_active_path", 0
-            # 只保留最近 200 条已完成记录，避免文件无限增长
+            # 只保留最近 200 条已完成记录，避免文件无限增长。
+            # 关键：不要把 active 重排到列表前面（旧实现 active + done，再按列表顺序 done[-200:] 裁剪）：
+            # active 被移到前面后一旦完成，下一轮裁剪会把它当成"最旧"丢掉，外部工具轮询该 job_id
+            # 就会一直 404、卡在等待里（2026-12-25 实测：3 个刚完成的 bdw 任务被裁掉，beidewu 卡 18/21）。
+            # 这里保持 self.jobs 原始顺序，只丢掉 finished_at（无则 enqueued_at）最旧的已完成记录，active 永不丢。
             done = [j for j in self.jobs if j.get("state") not in ("queued", "running")]
             if len(done) > 200:
-                done = done[-200:]
-                self.jobs = active + done
+                done.sort(key=lambda j: (j.get("finished_at") or j.get("enqueued_at") or 0))
+                drop = set(id(j) for j in done[:-200])
+                self.jobs = [j for j in self.jobs if id(j) not in drop]
             item = {
                 "job_id": job["job_id"],
                 "paths": list(job.get("paths") or []),
